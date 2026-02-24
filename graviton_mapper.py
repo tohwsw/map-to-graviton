@@ -4,24 +4,56 @@ from typing import Optional, Dict, List
 from pathlib import Path
 
 class GravitonMapper:
-    def __init__(self, region: str = 'us-east-1', rules_file: str = 'mapping_rules.json'):
+    def __init__(self, region: str = 'us-east-1', rules_file: str = 'mapping_rules.json', service_type: str = 'ec2', engine: str = None):
         self.region = region
+        self.service_type = service_type.lower()
+        self.engine = engine
         self.pricing_client = boto3.client('pricing', region_name='us-east-1')
         self.ec2_client = boto3.client('ec2', region_name=region)
         self.rules = self._load_rules(rules_file)
         
+        # Validate engine for RDS
+        if self.service_type == 'rds' and self.engine:
+            graviton_compatible = ['postgres', 'mysql', 'mariadb', 'aurora-mysql', 'aurora-postgresql']
+            if self.engine.lower() not in graviton_compatible:
+                raise ValueError(f"Engine '{self.engine}' does not support Graviton instances")
+        
     def _get_instance_details(self, instance_type: str) -> Optional[Dict]:
         """Get instance details from AWS Pricing API"""
         try:
-            response = self.pricing_client.get_products(
-                ServiceCode='AmazonEC2',
-                Filters=[
+            if self.service_type == 'ec2':
+                filters = [
                     {'Type': 'TERM_MATCH', 'Field': 'instanceType', 'Value': instance_type},
                     {'Type': 'TERM_MATCH', 'Field': 'location', 'Value': self._get_location_name()},
                     {'Type': 'TERM_MATCH', 'Field': 'operatingSystem', 'Value': 'Linux'},
                     {'Type': 'TERM_MATCH', 'Field': 'tenancy', 'Value': 'Shared'},
                     {'Type': 'TERM_MATCH', 'Field': 'capacitystatus', 'Value': 'Used'}
-                ],
+                ]
+                service_code = 'AmazonEC2'
+            else:  # rds
+                filters = [
+                    {'Type': 'TERM_MATCH', 'Field': 'instanceType', 'Value': instance_type},
+                    {'Type': 'TERM_MATCH', 'Field': 'location', 'Value': self._get_location_name()},
+                    {'Type': 'TERM_MATCH', 'Field': 'deploymentOption', 'Value': 'Single-AZ'}
+                ]
+                if self.engine:
+                    engine_map = {
+                        'postgres': 'PostgreSQL',
+                        'mysql': 'MySQL',
+                        'mariadb': 'MariaDB',
+                        'aurora-mysql': 'Aurora MySQL',
+                        'aurora-postgresql': 'Aurora PostgreSQL'
+                    }
+                    filters.append({
+                        'Type': 'TERM_MATCH',
+                        'Field': 'databaseEngine',
+                        'Value': engine_map.get(self.engine.lower(), self.engine)
+                    })
+                service_code = 'AmazonRDS'
+            
+            response = self.pricing_client.get_products(
+                ServiceCode=service_code,
+                Filters=filters,
                 MaxResults=1
             )
             
@@ -54,16 +86,22 @@ class GravitonMapper:
     
     def _apply_mapping_rules(self, instance_type: str, instance_details: Dict) -> Optional[str]:
         """Apply rules to map x86 instance to Graviton equivalent"""
-        parts = instance_type.split('.')
+        # Strip db. prefix for RDS
+        clean_type = instance_type.replace('db.', '')
+        parts = clean_type.split('.')
         if len(parts) != 2:
             return None
         
         family, size = parts[0], parts[1]
-        graviton_family = self.rules['instance_family_mappings'].get(family)
+        mapping_key = f"{self.service_type}_instance_family_mappings"
+        graviton_family = self.rules.get(mapping_key, {}).get(family)
         
         if not graviton_family:
             return None
         
+        # Add db. prefix back for RDS
+        if self.service_type == 'rds':
+            return f"db.{graviton_family}.{size}"
         return f"{graviton_family}.{size}"
     
     def _check_vcpu_limit(self, instance_type: str, graviton_instance: str, instance_details: Dict) -> Dict:
@@ -71,17 +109,31 @@ class GravitonMapper:
         attributes = instance_details.get('product', {}).get('attributes', {})
         vcpu = int(attributes.get('vcpu', 0))
         
-        graviton_family = graviton_instance.split('.')[0]
+        # Strip db. prefix for family lookup
+        clean_graviton = graviton_instance.replace('db.', '')
+        graviton_family = clean_graviton.split('.')[0]
         generation = self.rules['graviton_generations'].get(graviton_family)
         
         if generation:
             vcpu_limit = self.rules['graviton_vcpu_limits'].get(generation, 192)
             if vcpu > vcpu_limit:
+                # Suggest Graviton4 if exceeds limit
+                graviton4_limit = self.rules['graviton_vcpu_limits'].get('graviton4', 192)
+                suggestion = None
+                if vcpu <= graviton4_limit and generation != 'graviton4':
+                    # Find Graviton4 equivalent
+                    family_base = graviton_family.rstrip('gd')  # Remove 'g' or 'gd'
+                    graviton4_family = f"{family_base[0]}8g"  # e.g., m6g -> m8g, r7g -> r8g
+                    if graviton4_family in self.rules['graviton_generations']:
+                        size = clean_graviton.split('.')[1]
+                        suggestion = f"db.{graviton4_family}.{size}" if self.service_type == 'rds' else f"{graviton4_family}.{size}"
+                
                 return {
                     'exceeds_limit': True,
                     'vcpu': vcpu,
                     'limit': vcpu_limit,
-                    'generation': generation
+                    'generation': generation,
+                    'suggestion': suggestion
                 }
         
         return {'exceeds_limit': False}
@@ -111,13 +163,18 @@ class GravitonMapper:
         # Check vCPU limits
         vcpu_check = self._check_vcpu_limit(instance_type, graviton_instance, source_details)
         if vcpu_check['exceeds_limit']:
+            reason = f"Exceeds {vcpu_check['generation']} vCPU limit ({vcpu_check['vcpu']} > {vcpu_check['limit']})"
+            if vcpu_check.get('suggestion'):
+                reason += f". Consider {vcpu_check['suggestion']} (Graviton4, up to 192 vCPUs)"
+            
             return {
                 'source': instance_type,
                 'target': graviton_instance,
                 'available': False,
-                'reason': f"Exceeds {vcpu_check['generation']} vCPU limit ({vcpu_check['vcpu']} > {vcpu_check['limit']})",
+                'reason': reason,
                 'vcpu': vcpu_check['vcpu'],
-                'vcpu_limit': vcpu_check['limit']
+                'vcpu_limit': vcpu_check['limit'],
+                'suggestion': vcpu_check.get('suggestion')
             }
         
         # Check if Graviton instance exists in region
@@ -141,6 +198,14 @@ class GravitonMapper:
 
 # Example usage
 if __name__ == '__main__':
-    mapper = GravitonMapper(region='ap-southeast-1')
-    result = mapper.map_to_graviton('r6i.xlarge')
+    # EC2 example
+    ec2_mapper = GravitonMapper(region='ap-southeast-1', service_type='ec2')
+    result = ec2_mapper.map_to_graviton('r5.12xlarge')
+    print("EC2 Mapping:")
+    print(json.dumps(result, indent=2))
+    
+    # RDS example with PostgreSQL
+    rds_mapper = GravitonMapper(region='ap-southeast-1', service_type='rds', engine='aurora-postgresql')
+    result = rds_mapper.map_to_graviton('db.r5.12xlarge')
+    print("RDS Mapping:")
     print(json.dumps(result, indent=2))

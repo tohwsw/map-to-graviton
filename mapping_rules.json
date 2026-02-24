@@ -14,6 +14,8 @@
     "r6g": "graviton2",
     "r6gd": "graviton2",
     "r6gn": "graviton2",
+    "x2g": "graviton2",
+    "x2gd": "graviton2",
     "m7g": "graviton3",
     "m7gd": "graviton3",
     "c7g": "graviton3",
@@ -29,7 +31,7 @@
     "c8g": "graviton4",
     "r8g": "graviton4"
   },
-  "instance_family_mappings": {
+  "ec2_instance_family_mappings": {
     "m4": "m6g",
     "m5": "m6g",
     "m5a": "m6g",
@@ -98,5 +100,22 @@
     "d3en": "",
     "h1": "",
     "hpc6a": "hpc7g"
+  },
+  "rds_instance_family_mappings": {
+    "m4": "m6g",
+    "m5": "m6g",
+    "m5d": "m6gd",
+    "m6i": "m7g",
+    "m6id": "m7gd",
+    "m7i": "m8g",
+    "r4": "r6g",
+    "r5": "r6g",
+    "r5b": "r6gd",
+    "r5d": "r6gd",
+    "r6i": "r7g",
+    "r6id": "r7gd",
+    "r7i": "r8g",
+    "t2": "t4g",
+    "t3": "t4g"
   }
 }
